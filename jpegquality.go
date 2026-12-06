@@ -3,6 +3,7 @@ package jpegquality
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 )
@@ -26,7 +27,15 @@ const (
 	//from  /usr/lib/go/src/image/jpeg/reader.go
 	dhtMarker = 0xc4 // Define Huffman Table.
 	dqtMarker = 0xdb // Define Quantization Table.
-	maxTq     = 3
+
+	// Standalone markers carry no length field, so they can be skipped without
+	// reading a segment body; libjpeg's read_markers treats them the same way.
+	temMarker = 0x01 // TEM, temporary private use.
+	rstMarker = 0xd0 // RST0, followed by RST1..RST7.
+	soiMarker = 0xd8 // Start of image.
+	eoiMarker = 0xd9 // End of image.
+
+	maxTq = 3
 )
 
 var quant [maxTq + 1]block // Quantization tables, in zig-zag order.
@@ -91,6 +100,8 @@ func New(rs io.ReadSeeker) (qr Qualitier, err error) {
 	)
 	_, err = jr.rs.Read(sign)
 	if err != nil {
+		slog.Info("read fail", "err", err)
+		err = fmt.Errorf("%w: reading signature: %w", ErrInvalidJPEG, err)
 		return
 	}
 	if sign[0] != 0xff || sign[1] != 0xd8 {
@@ -107,6 +118,13 @@ func New(rs io.ReadSeeker) (qr Qualitier, err error) {
 	return
 }
 
+// readQuality walks the marker segments until it finds the luminance
+// quantization table. The marker scan resyncs byte by byte, so a segment whose
+// length field is too short no longer hides the DQT (see readMarker). Two gaps
+// remain there: a length field longer than the real payload seeks past the DQT
+// and the scan runs into EOF, and garbage containing a marker byte that is
+// followed by a plausible length field (say FF C4 and two nonzero bytes) is
+// taken for a segment and skipped.
 func (jr *jpegReader) readQuality() (q int, err error) {
 	for {
 		mark := jr.readMarker()
@@ -114,6 +132,18 @@ func (jr *jpegReader) readQuality() (q int, err error) {
 			err = ErrInvalidJPEG
 			slog.Info("invaild jpeg", "mark", mark)
 			return
+		}
+		// EOI here means the scan reached the end of the file without a DQT.
+		if mark == 0xff00|eoiMarker {
+			err = ErrInvalidJPEG
+			slog.Info("invaild jpeg", "mark", mark, "reason", "EOI before quantization table")
+			return
+		}
+		// A standalone marker has no length field: readQuality must not consume
+		// two bytes as a length, or the scan loses sync with the stream.
+		if isStandaloneMarker(mark) {
+			slog.Debug("standalone marker", "mark", mark)
+			continue
 		}
 		var (
 			length, tableindex int
@@ -123,6 +153,7 @@ func (jr *jpegReader) readQuality() (q int, err error) {
 		_, err = jr.rs.Read(sign)
 		if err != nil {
 			slog.Info("read fail", "err", err)
+			err = fmt.Errorf("%w: reading segment length: %w", ErrInvalidJPEG, err)
 			return
 		}
 
@@ -136,6 +167,7 @@ func (jr *jpegReader) readQuality() (q int, err error) {
 			_, err = jr.rs.Seek(int64(length), 1)
 			if err != nil {
 				slog.Info("seek fail", "err", err)
+				err = fmt.Errorf("%w: skipping segment: %w", ErrInvalidJPEG, err)
 				return
 			}
 			continue
@@ -154,6 +186,7 @@ func (jr *jpegReader) readQuality() (q int, err error) {
 		n, err = jr.rs.Read(tabuf)
 		if err != nil {
 			slog.Info("read fail", "err", err)
+			err = fmt.Errorf("%w: reading quantization table: %w", ErrInvalidJPEG, err)
 			return
 		}
 		slog.Debug("read", "bytes", n)
@@ -242,18 +275,18 @@ func getTableName(index int) string {
 }
 
 func (jr *jpegReader) readMarker() int {
-	b := make([]byte, 1)
+	var b [1]byte
 	// Skip garbage and fill bytes with the same rules as libjpeg's next_marker.
 	for {
 		// Discard bytes up to the next 0xFF.
 		for b[0] != 0xff {
-			if _, err := io.ReadFull(jr.rs, b); err != nil {
+			if _, err := io.ReadFull(jr.rs, b[:]); err != nil {
 				return 0
 			}
 		}
 		// Skip any run of 0xFF fill bytes.
 		for b[0] == 0xff {
-			if _, err := io.ReadFull(jr.rs, b); err != nil {
+			if _, err := io.ReadFull(jr.rs, b[:]); err != nil {
 				return 0
 			}
 		}
@@ -263,6 +296,16 @@ func (jr *jpegReader) readMarker() int {
 		}
 		return 0xff<<8 | int(b[0])
 	}
+}
+
+// isStandaloneMarker reports whether mark carries no length field. RST0..RST7
+// and TEM can legally appear where a segment marker is expected, for instance
+// when a reseek lands inside garbage, and SOI may repeat before the frame
+// header; none of them may be followed by a length read.
+func isStandaloneMarker(mark int) bool {
+	c := mark & 0xff
+	return mark == 0xff00|temMarker || mark == 0xff00|soiMarker ||
+		(c >= rstMarker && c <= rstMarker+7)
 }
 
 func (jr *jpegReader) Quality() int {

@@ -1,6 +1,7 @@
 package jpegquality
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"log/slog"
@@ -26,10 +27,7 @@ func TestJpegQuality(t *testing.T) {
 		}
 	)
 	for _, c := range cases {
-		buf, err := base64.StdEncoding.DecodeString(c.s)
-		if err != nil {
-			t.Fatal(err)
-		}
+		buf := decodeFixture(t, c.s)
 
 		j, err := NewWithBytes(buf)
 		if err != nil {
@@ -80,6 +78,16 @@ func TestJpegQualityResync(t *testing.T) {
 	short := append([]byte(nil), base...)
 	short[4], short[5] = 0x00, 0x0f // APP0 length one byte short
 
+	// overstated returns the fixture with an APP1 segment that declares 8 bytes
+	// but carries 16 KiB, the shape of the file that motivated the byte-wise
+	// resync (libjpeg: "extraneous bytes before marker").
+	overstated := func() []byte {
+		seg := append([]byte{0xff, 0xe1, 0x00, 0x08}, bytes.Repeat([]byte("xmp "), 4<<10)...)
+		out := append([]byte{}, base[:dqt]...)
+		out = append(out, seg...)
+		return append(out, base[dqt:]...)
+	}()
+
 	okCases := []struct {
 		name string
 		in   []byte
@@ -89,6 +97,11 @@ func TestJpegQualityResync(t *testing.T) {
 		{"single fill byte", ins([]byte{0xff})},
 		{"stuffed FF00 in garbage", ins([]byte{0x20, 0xff, 0x00})},
 		{"APP0 length short by one", short},
+		{"overstated APP1 length", overstated},
+		{"garbage with RST marker", ins([]byte{0x20, 0xff, 0xd0, 0x20})},
+		{"garbage with TEM marker", ins([]byte{0x20, 0xff, 0x01, 0x20})},
+		{"garbage with SOI bytes", ins([]byte{0x20, 0xff, 0xd8, 0x20})},
+		{"fill run then RST", ins([]byte{0xff, 0xff, 0xd3})},
 	}
 	for _, c := range okCases {
 		t.Run(c.name, func(t *testing.T) {
@@ -110,6 +123,10 @@ func TestJpegQualityResync(t *testing.T) {
 		{"EOF after lone FF", trunc([]byte{0x20, 0xff})},
 		{"EOF after fill bytes", trunc([]byte{0x20, 0xff, 0xff})},
 		{"EOF after FF00", trunc([]byte{0x20, 0xff, 0x00})},
+		{"truncated after DQT marker", trunc([]byte{0xff, 0xdb})},
+		{"truncated after EOI", trunc([]byte{0xff, 0xd9})},
+		{"empty input", nil},
+		{"single FF byte", []byte{0xff}},
 	}
 	for _, c := range errCases {
 		t.Run(c.name, func(t *testing.T) {
@@ -139,6 +156,19 @@ func TestJpegQualityRejectsBadSOI(t *testing.T) {
 			t.Fatalf("want ErrInvalidJPEG, got err %v", err)
 		}
 	})
+}
+
+// TestJpegQualityOverstatedSegmentLength pins down current behaviour, not the
+// desired one: a length field longer than the real payload makes readQuality
+// seek past the DQT, and the scan then runs into EOF. Recovering from that
+// needs a fallback rescan from the marker position, which is not implemented.
+func TestJpegQualityOverstatedSegmentLength(t *testing.T) {
+	in := append([]byte(nil), decodeFixture(t, jpegData1)...)
+	n := int(in[4])<<8 | int(in[5])
+	in[4], in[5] = byte((n+1)>>8), byte(n+1) // APP0 length one byte too long
+	if _, err := NewWithBytes(in); !errors.Is(err, ErrInvalidJPEG) {
+		t.Fatalf("want ErrInvalidJPEG, got err %v", err)
+	}
 }
 
 const (
